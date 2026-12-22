@@ -2,14 +2,18 @@ import asyncio
 import logging
 import os
 import queue
+from datetime import timezone
 from logging.handlers import RotatingFileHandler
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import flet as ft
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
 
 load_dotenv()
+
+KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
 DEFAULT_LOG_FILE = os.getenv("LOG_FILE", "status_tracker.log")
 MAX_UI_USERS = 250
@@ -134,10 +138,12 @@ async def main(page: ft.Page) -> None:
         status_label.value = label
         status_icon.color = color
 
-    def update_user_status(user_id: str, name: str, state: str) -> None:
+    def update_user_status(
+        user_id: str, name: str, state: str, last_online: str
+    ) -> None:
         is_online = state == "ONLINE"
         icon_color = ft.Colors.GREEN_400 if is_online else ft.Colors.GREY_400
-        subtitle = f"ID: {user_id} — {state}"
+        subtitle = f"ID: {user_id} — {state} {f'— Last Online: {last_online}' if state != 'ONLINE' else f''}"
 
         if user_id not in user_status_tiles:
             if len(user_status_tiles) >= MAX_UI_USERS:
@@ -254,9 +260,20 @@ async def main(page: ft.Page) -> None:
                     name = (
                         user.first_name if user and user.first_name else "Target User"
                     )
+                    last_online = getattr(user.status, "was_online", None)
+                    if not last_online is None:
+                        last_online = last_online.astimezone(KYIV_TZ).strftime(
+                            "%Y-%m-%d %H:%M:%S %Z"
+                        )
                     state = "ONLINE" if event.online else "OFFLINE"
-                    logger.info("%s (%s) is now %s.", name, event.user_id, state)
-                    update_user_status(uid_str, name, state)
+                    logger.info(
+                        "%s (%s) is now %s.",
+                        name,
+                        event.user_id,
+                        state,
+                        (last_online if state != "ONLINE" else ""),
+                    )
+                    update_user_status(uid_str, name, state, last_online)
 
             set_status("CONNECTING", ft.Colors.AMBER_400)
             page.update()
