@@ -114,7 +114,7 @@ async def main(page: ft.Page) -> None:
     log_list = ft.ListView(expand=True, spacing=2, auto_scroll=True)
     log_box = ft.Container(
         content=log_list,
-        expand=True,
+        height=240,
         border=ft.Border.all(1, ft.Colors.WHITE_24),
         border_radius=8,
         padding=8,
@@ -373,6 +373,7 @@ async def main(page: ft.Page) -> None:
         trailing=clear_btn,
         expanded=True,
         maintain_state=True,
+        expand=True,
         controls=[log_box],
     )
 
