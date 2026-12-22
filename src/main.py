@@ -266,13 +266,15 @@ async def main(page: ft.Page) -> None:
                             "%Y-%m-%d %H:%M:%S %Z"
                         )
                     state = "ONLINE" if event.online else "OFFLINE"
-                    logger.info(
-                        "%s (%s) is now %s.",
-                        name,
-                        event.user_id,
-                        state,
-                        (last_online if state != "ONLINE" else ""),
-                    )
+                    if state == "ONLINE":
+                        logger.info("%s (%s) is now ONLINE.", name, event.user_id)
+                    else:
+                        logger.info(
+                            "%s (%s) is now OFFLINE (last online: %s).",
+                            name,
+                            event.user_id,
+                            last_online,
+                        )
                     update_user_status(uid_str, name, state, last_online)
 
             set_status("CONNECTING", ft.Colors.AMBER_400)
