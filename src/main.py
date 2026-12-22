@@ -1,34 +1,34 @@
+import asyncio
 import logging
 import os
+import queue
 from logging.handlers import RotatingFileHandler
+from typing import Optional
 
+import flet as ft
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
 
 load_dotenv()
 
-api_id = int(os.getenv("API_ID"))
-api_hash = os.getenv("API_HASH")
-target_user_ids = {
-    uid.strip() for uid in os.getenv("TARGET_USER_ID", "").split(",") if uid.strip()
-}
-
-LOG_FILE = os.getenv("LOG_FILE", "status_tracker.log")
-
-logger = logging.getLogger("telegram_tracker")
-logger.setLevel(logging.INFO)
-logger.propagate = False
+DEFAULT_LOG_FILE = os.getenv("LOG_FILE", "status_tracker.log")
+MAX_UI_USERS = 250
+MAX_UI_LOGS = 500
 
 formatter = logging.Formatter(
     "[%(asctime)s] [%(levelname)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 
+logger = logging.getLogger("telegram_tracker")
+logger.setLevel(logging.INFO)
+logger.propagate = False
+
 console_handler = logging.StreamHandler()
 console_handler.setFormatter(formatter)
 
 file_handler = RotatingFileHandler(
-    LOG_FILE,
+    DEFAULT_LOG_FILE,
     maxBytes=5 * 1024 * 1024,
     backupCount=3,
     encoding="utf-8",
@@ -40,49 +40,362 @@ logger.addHandler(file_handler)
 
 logging.getLogger("telethon").setLevel(logging.WARNING)
 
-client = TelegramClient("session_name", api_id, api_hash)
+
+class QueueLogHandler(logging.Handler):
+    def __init__(self, log_queue: queue.Queue):
+        super().__init__()
+        self.log_queue = log_queue
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self.log_queue.put_nowait(self.format(record))
+        except Exception:
+            pass
 
 
-@client.on(events.UserUpdate)
-async def handler(event):
-    if str(event.user_id) not in target_user_ids:
-        return
-
-    if event.online is not None:
-        user = await event.get_user()
-        if user is None:
-            try:
-                user = await client.get_entity(event.user_id)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to fetch user entity for %s: %s",
-                    event.user_id,
-                    exc,
-                )
-                user = None
-
-        name = user.first_name if user and user.first_name else "Target User"
-        state = "ONLINE" if event.online else "OFFLINE"
-        logger.info("%s (%s) is now %s.", name, event.user_id, state)
+def parse_target_ids(raw: str) -> set[str]:
+    return {uid.strip() for uid in raw.split(",") if uid.strip()}
 
 
-async def main():
-    await client.start()
-    await client.get_dialogs()
-    logger.info(
-        "Listening for status changes for user(s) %s... (log file: %s)",
-        sorted(target_user_ids),
-        LOG_FILE,
+def is_target_user(user_id: int | str, raw_targets: str) -> bool:
+    targets = parse_target_ids(raw_targets)
+    return "*" in targets or str(user_id) in targets
+
+
+async def main(page: ft.Page) -> None:
+    page.title = "Telegram Status Tracker"
+    page.window.width = 760
+    page.window.height = 620
+    page.theme_mode = ft.ThemeMode.DARK
+
+    log_queue: queue.Queue[str] = queue.Queue()
+    ui_log_handler = QueueLogHandler(log_queue)
+    ui_log_handler.setFormatter(formatter)
+    logger.addHandler(ui_log_handler)
+
+    client: Optional[TelegramClient] = None
+    tracker_task: Optional[asyncio.Task] = None
+    session_lock = asyncio.Lock()
+    stop_requested = False
+
+    api_id_field = ft.TextField(
+        label="API_ID",
+        value=os.getenv("API_ID", ""),
+        width=180,
+        dense=True,
     )
-    try:
-        await client.run_until_disconnected()
-    except Exception:
-        logger.exception("Critical error while running the client")
-        raise
+    api_hash_field = ft.TextField(
+        label="API_HASH",
+        value=os.getenv("API_HASH", ""),
+        password=True,
+        can_reveal_password=True,
+        expand=True,
+        dense=True,
+    )
+    targets_field = ft.TextField(
+        label="TARGET_USER_ID (comma-separated, * for all)",
+        value=os.getenv("TARGET_USER_ID", ""),
+        expand=True,
+        dense=True,
+    )
+    log_file_text = ft.Text(
+        f"Log file: {DEFAULT_LOG_FILE}",
+        size=12,
+        color=ft.Colors.GREY_400,
+    )
+
+    status_label = ft.Text("DISCONNECTED")
+    status_icon = ft.Icon(ft.Icons.CIRCLE, size=12, color=ft.Colors.GREY_500)
+    status_chip = ft.Chip(label=status_label, leading=status_icon)
+
+    user_statuses_column = ft.Column(spacing=6, scroll=ft.ScrollMode.AUTO, height=450)
+    user_status_tiles: dict[str, tuple[ft.Icon, ft.Text, ft.Text]] = {}
+
+    log_list = ft.ListView(expand=True, spacing=2, auto_scroll=True)
+
+    auth_future: Optional[asyncio.Future] = None
+    auth_prompt_text = ft.Text("")
+    auth_input = ft.TextField(label="Value", autofocus=True)
+    auth_dialog = ft.AlertDialog(
+        modal=True,
+        title=ft.Text("Telegram Authentication"),
+        content=ft.Column([auth_prompt_text, auth_input], tight=True, width=340),
+        actions=[],
+    )
+
+    def set_status(label: str, color: str) -> None:
+        status_label.value = label
+        status_icon.color = color
+
+    def update_user_status(user_id: str, name: str, state: str) -> None:
+        is_online = state == "ONLINE"
+        icon_color = ft.Colors.GREEN_400 if is_online else ft.Colors.GREY_400
+        subtitle = f"ID: {user_id} — {state}"
+
+        if user_id not in user_status_tiles:
+            if len(user_status_tiles) >= MAX_UI_USERS:
+                oldest_id = next(iter(user_status_tiles))
+                user_status_tiles.pop(oldest_id, None)
+                if user_statuses_column.controls:
+                    user_statuses_column.controls.pop(0)
+
+            icon = ft.Icon(ft.Icons.PERSON, color=icon_color)
+            title = ft.Text(name, weight=ft.FontWeight.W_600)
+            sub = ft.Text(subtitle, size=12)
+            user_status_tiles[user_id] = (icon, title, sub)
+            user_statuses_column.controls.append(
+                ft.ListTile(dense=True, leading=icon, title=title, subtitle=sub)
+            )
+        else:
+            icon, title, sub = user_status_tiles[user_id]
+            icon.color = icon_color
+            title.value = name
+            sub.value = subtitle
+
+    async def prompt_auth(prompt_text: str, is_password: bool = False) -> str:
+        nonlocal auth_future
+        loop = asyncio.get_running_loop()
+        auth_future = loop.create_future()
+
+        auth_prompt_text.value = prompt_text
+        auth_input.value = ""
+        auth_input.password = is_password
+
+        def close_dialog() -> None:
+            auth_dialog.open = False
+            page.update()
+
+        def submit(_e=None) -> None:
+            if auth_future and not auth_future.done():
+                auth_future.set_result(auth_input.value.strip())
+            close_dialog()
+
+        def cancel(_e=None) -> None:
+            if auth_future and not auth_future.done():
+                auth_future.cancel()
+            close_dialog()
+
+        auth_input.on_submit = submit
+        auth_dialog.actions = [
+            ft.TextButton("Cancel", on_click=cancel),
+            ft.FilledButton("Submit", on_click=submit),
+        ]
+
+        page.show_dialog(auth_dialog)
+        page.update()
+        return await auth_future
+
+    async def disconnect_client() -> None:
+        nonlocal client
+        if client is None:
+            return
+        active = client
+        client = None
+        try:
+            if active.is_connected():
+                await active.disconnect()
+        except Exception:
+            logger.exception("Error while disconnecting Telegram client")
+
+    async def run_tracker() -> None:
+        nonlocal client, stop_requested
+        stop_requested = False
+
+        async with session_lock:
+            try:
+                api_id = int(api_id_field.value.strip())
+            except ValueError:
+                logger.error("API_ID must be a valid integer.")
+                set_status("ERROR", ft.Colors.RED_400)
+                start_btn.disabled = False
+                stop_btn.disabled = True
+                page.update()
+                return
+
+            api_hash = api_hash_field.value.strip()
+            if not api_hash:
+                logger.error("API_HASH is required.")
+                set_status("ERROR", ft.Colors.RED_400)
+                start_btn.disabled = False
+                stop_btn.disabled = True
+                page.update()
+                return
+
+            await disconnect_client()
+            local_client = TelegramClient("session_name", api_id, api_hash)
+            client = local_client
+
+            @local_client.on(events.UserUpdate)
+            async def handler(event):
+                uid_str = str(event.user_id)
+                if not is_target_user(uid_str, targets_field.value):
+                    return
+
+                if event.online is not None:
+                    user = await event.get_user()
+                    if user is None:
+                        try:
+                            user = await local_client.get_entity(event.user_id)
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to fetch user entity for %s: %s",
+                                event.user_id,
+                                exc,
+                            )
+                            user = None
+
+                    name = (
+                        user.first_name if user and user.first_name else "Target User"
+                    )
+                    state = "ONLINE" if event.online else "OFFLINE"
+                    logger.info("%s (%s) is now %s.", name, event.user_id, state)
+                    update_user_status(uid_str, name, state)
+
+            set_status("CONNECTING", ft.Colors.AMBER_400)
+            page.update()
+
+            try:
+                await local_client.start(
+                    phone=lambda: prompt_auth(
+                        "Enter your phone number (e.g. +380...):"
+                    ),
+                    code_callback=lambda: prompt_auth("Enter the Telegram login code:"),
+                    password=lambda: prompt_auth(
+                        "Enter your 2FA password:", is_password=True
+                    ),
+                )
+                await local_client.get_dialogs()
+
+                raw_targets = parse_target_ids(targets_field.value)
+                watch_all = "*" in raw_targets
+                display_targets = (
+                    ["* (all users)"] if watch_all else sorted(raw_targets)
+                )
+
+                for uid in sorted(raw_targets - {"*"}):
+                    update_user_status(uid, "Target User", "UNKNOWN")
+
+                set_status("LISTENING", ft.Colors.GREEN_400)
+                logger.info(
+                    "Listening for status changes for user(s) %s... (log file: %s)",
+                    display_targets,
+                    DEFAULT_LOG_FILE,
+                )
+                page.update()
+
+                await local_client.run_until_disconnected()
+            except asyncio.CancelledError:
+                logger.info("Tracker task cancelled.")
+            except Exception:
+                logger.exception("Critical error while running the client")
+                set_status("ERROR", ft.Colors.RED_400)
+            finally:
+                if client is local_client:
+                    await disconnect_client()
+                else:
+                    try:
+                        if local_client.is_connected():
+                            await local_client.disconnect()
+                    except Exception:
+                        pass
+
+                start_btn.disabled = False
+                stop_btn.disabled = True
+                if not stop_requested and status_label.value != "ERROR":
+                    set_status("DISCONNECTED", ft.Colors.GREY_500)
+                page.update()
+
+    async def on_start_click(_e) -> None:
+        nonlocal tracker_task
+        if session_lock.locked() or (tracker_task and not tracker_task.done()):
+            return
+        start_btn.disabled = True
+        stop_btn.disabled = False
+        page.update()
+        tracker_task = asyncio.create_task(run_tracker())
+
+    async def on_stop_click(_e) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        stop_btn.disabled = True
+        set_status("STOPPING", ft.Colors.AMBER_400)
+        logger.info("Stopped by user.")
+        page.update()
+
+        await disconnect_client()
+        if tracker_task and not tracker_task.done():
+            tracker_task.cancel()
+
+    def on_clear_logs(_e) -> None:
+        log_list.controls.clear()
+        page.update()
+
+    async def drain_logs_loop() -> None:
+        while True:
+            changed = False
+            while not log_queue.empty():
+                msg = log_queue.get_nowait()
+                log_list.controls.append(
+                    ft.Text(msg, font_family="Consolas", size=12, selectable=True)
+                )
+                if len(log_list.controls) > MAX_UI_LOGS:
+                    del log_list.controls[: len(log_list.controls) - MAX_UI_LOGS]
+                changed = True
+            if changed:
+                page.update()
+            await asyncio.sleep(0.25)
+
+    start_btn = ft.FilledButton(
+        "Start", icon=ft.Icons.PLAY_ARROW, on_click=on_start_click
+    )
+    stop_btn = ft.OutlinedButton(
+        "Stop",
+        icon=ft.Icons.STOP,
+        disabled=True,
+        on_click=on_stop_click,
+    )
+    clear_btn = ft.TextButton(
+        "Clear logs",
+        icon=ft.Icons.DELETE_OUTLINE,
+        on_click=on_clear_logs,
+    )
+
+    page.add(
+        ft.Row(
+            [
+                ft.Text("Telegram Status Tracker", size=22, weight=ft.FontWeight.BOLD),
+                status_chip,
+            ],
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+        ),
+        ft.Row([api_id_field, api_hash_field]),
+        ft.Row([targets_field, start_btn, stop_btn]),
+        ft.Divider(),
+        ft.Text("Tracked Users", weight=ft.FontWeight.W_600),
+        ft.Container(
+            content=user_statuses_column,
+            border=ft.Border.all(1, ft.Colors.WHITE_24),
+            border_radius=8,
+            padding=8,
+        ),
+        ft.Row(
+            [
+                ft.Text("Live Logs", weight=ft.FontWeight.W_600),
+                ft.Row([log_file_text, clear_btn]),
+            ],
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+        ),
+        ft.Container(
+            content=log_list,
+            expand=True,
+            border=ft.Border.all(1, ft.Colors.WHITE_24),
+            border_radius=8,
+            padding=8,
+        ),
+    )
+
+    page.run_task(drain_logs_loop)
 
 
 if __name__ == "__main__":
-    try:
-        client.loop.run_until_complete(main())
-    except KeyboardInterrupt:
-        logger.info("Stopped by user.")
+    ft.run(main)
