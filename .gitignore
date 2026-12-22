@@ -11,3 +11,4 @@ wheels/
 
 .env
 session_name.session
+*.log
