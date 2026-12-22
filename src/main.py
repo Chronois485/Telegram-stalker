@@ -112,6 +112,13 @@ async def main(page: ft.Page) -> None:
     user_status_tiles: dict[str, tuple[ft.Icon, ft.Text, ft.Text]] = {}
 
     log_list = ft.ListView(expand=True, spacing=2, auto_scroll=True)
+    log_box = ft.Container(
+        content=log_list,
+        expand=True,
+        border=ft.Border.all(1, ft.Colors.WHITE_24),
+        border_radius=8,
+        padding=8,
+    )
 
     auth_future: Optional[asyncio.Future] = None
     auth_prompt_text = ft.Text("")
@@ -360,6 +367,15 @@ async def main(page: ft.Page) -> None:
         on_click=on_clear_logs,
     )
 
+    logs_panel = ft.ExpansionTile(
+        title=ft.Text("Live Logs", weight=ft.FontWeight.W_600),
+        subtitle=log_file_text,
+        trailing=clear_btn,
+        expanded=True,
+        maintain_state=True,
+        controls=[log_box],
+    )
+
     page.add(
         ft.Row(
             [
@@ -378,20 +394,7 @@ async def main(page: ft.Page) -> None:
             border_radius=8,
             padding=8,
         ),
-        ft.Row(
-            [
-                ft.Text("Live Logs", weight=ft.FontWeight.W_600),
-                ft.Row([log_file_text, clear_btn]),
-            ],
-            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-        ),
-        ft.Container(
-            content=log_list,
-            expand=True,
-            border=ft.Border.all(1, ft.Colors.WHITE_24),
-            border_radius=8,
-            padding=8,
-        ),
+        logs_panel,
     )
 
     page.run_task(drain_logs_loop)
