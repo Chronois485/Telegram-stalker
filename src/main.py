@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 import queue
-from datetime import timezone
+import signal
 from logging.handlers import RotatingFileHandler
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -16,6 +16,7 @@ load_dotenv()
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 
 DEFAULT_LOG_FILE = os.getenv("LOG_FILE", "status_tracker.log")
+SESSION_NAME = os.getenv("SESSION_NAME", "session_name")
 MAX_UI_USERS = 250
 MAX_UI_LOGS = 500
 
@@ -45,6 +46,15 @@ logger.addHandler(file_handler)
 logging.getLogger("telethon").setLevel(logging.WARNING)
 
 
+def is_gui_disabled() -> bool:
+    return os.getenv("DISABLE_GUI", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 class QueueLogHandler(logging.Handler):
     def __init__(self, log_queue: queue.Queue):
         super().__init__()
@@ -64,6 +74,119 @@ def parse_target_ids(raw: str) -> set[str]:
 def is_target_user(user_id: int | str, raw_targets: str) -> bool:
     targets = parse_target_ids(raw_targets)
     return "*" in targets or str(user_id) in targets
+
+
+def format_last_online(user) -> Optional[str]:
+    status = getattr(user, "status", None) if user is not None else None
+    was_online = getattr(status, "was_online", None)
+    if was_online is None:
+        return None
+    return was_online.astimezone(KYIV_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def attach_user_update_handler(
+    client: TelegramClient,
+    raw_targets: str,
+    on_status_update=None,
+) -> None:
+    @client.on(events.UserUpdate)
+    async def handler(event):
+        uid_str = str(event.user_id)
+        if not is_target_user(uid_str, raw_targets):
+            return
+
+        if event.online is not None:
+            user = await event.get_user()
+            if user is None:
+                try:
+                    user = await client.get_entity(event.user_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to fetch user entity for %s: %s",
+                        event.user_id,
+                        exc,
+                    )
+                    user = None
+
+            name = user.first_name if user and user.first_name else "Target User"
+            last_online = format_last_online(user)
+            state = "ONLINE" if event.online else "OFFLINE"
+
+            if state == "ONLINE":
+                logger.info("%s (%s) is now ONLINE.", name, event.user_id)
+            else:
+                logger.info(
+                    "%s (%s) is now OFFLINE (last online: %s).",
+                    name,
+                    event.user_id,
+                    last_online or "unknown",
+                )
+
+            if on_status_update is not None:
+                on_status_update(uid_str, name, state, last_online or "unknown")
+
+
+async def run_cli_tracker() -> None:
+    raw_api_id = os.getenv("API_ID", "").strip()
+    api_hash = os.getenv("API_HASH", "").strip()
+    raw_targets = os.getenv("TARGET_USER_ID", "").strip()
+
+    try:
+        api_id = int(raw_api_id)
+    except ValueError:
+        logger.error("API_ID must be a valid integer in .env for CLI mode.")
+        return
+
+    if not api_hash:
+        logger.error("API_HASH is required in .env for CLI mode.")
+        return
+
+    client = TelegramClient(SESSION_NAME, api_id, api_hash)
+    attach_user_update_handler(client, raw_targets)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _request_stop() -> None:
+        logger.info("Shutdown signal received; stopping tracker...")
+        stop_event.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _request_stop)
+        except NotImplementedError:
+            pass
+
+    try:
+        await client.start()
+        await client.get_dialogs()
+
+        targets = parse_target_ids(raw_targets)
+        watch_all = "*" in targets
+        display_targets = ["* (all users)"] if watch_all else sorted(targets)
+        logger.info(
+            "CLI mode listening for status changes for user(s) %s... (log file: %s)",
+            display_targets,
+            DEFAULT_LOG_FILE,
+        )
+
+        disconnect_task = asyncio.create_task(client.run_until_disconnected())
+        stop_task = asyncio.create_task(stop_event.wait())
+        done, pending = await asyncio.wait(
+            {disconnect_task, stop_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+    except KeyboardInterrupt:
+        logger.info("Stopped by keyboard interrupt.")
+    except Exception:
+        logger.exception("Critical error while running the CLI client")
+    finally:
+        if client.is_connected():
+            await client.disconnect()
+        logger.info("Disconnected.")
 
 
 async def main(page: ft.Page) -> None:
@@ -143,7 +266,10 @@ async def main(page: ft.Page) -> None:
     ) -> None:
         is_online = state == "ONLINE"
         icon_color = ft.Colors.GREEN_400 if is_online else ft.Colors.GREY_400
-        subtitle = f"ID: {user_id} — {state} {f'— Last Online: {last_online}' if state != 'ONLINE' else f''}"
+        subtitle = (
+            f"ID: {user_id} — {state}"
+            f"{f' — Last Online: {last_online}' if state != 'ONLINE' else ''}"
+        )
 
         if user_id not in user_status_tiles:
             if len(user_status_tiles) >= MAX_UI_USERS:
@@ -235,47 +361,14 @@ async def main(page: ft.Page) -> None:
                 return
 
             await disconnect_client()
-            local_client = TelegramClient("session_name", api_id, api_hash)
+            local_client = TelegramClient(SESSION_NAME, api_id, api_hash)
             client = local_client
 
-            @local_client.on(events.UserUpdate)
-            async def handler(event):
-                uid_str = str(event.user_id)
-                if not is_target_user(uid_str, targets_field.value):
-                    return
-
-                if event.online is not None:
-                    user = await event.get_user()
-                    if user is None:
-                        try:
-                            user = await local_client.get_entity(event.user_id)
-                        except Exception as exc:
-                            logger.warning(
-                                "Failed to fetch user entity for %s: %s",
-                                event.user_id,
-                                exc,
-                            )
-                            user = None
-
-                    name = (
-                        user.first_name if user and user.first_name else "Target User"
-                    )
-                    last_online = getattr(user.status, "was_online", None)
-                    if not last_online is None:
-                        last_online = last_online.astimezone(KYIV_TZ).strftime(
-                            "%Y-%m-%d %H:%M:%S %Z"
-                        )
-                    state = "ONLINE" if event.online else "OFFLINE"
-                    if state == "ONLINE":
-                        logger.info("%s (%s) is now ONLINE.", name, event.user_id)
-                    else:
-                        logger.info(
-                            "%s (%s) is now OFFLINE (last online: %s).",
-                            name,
-                            event.user_id,
-                            last_online,
-                        )
-                    update_user_status(uid_str, name, state, last_online)
+            attach_user_update_handler(
+                local_client,
+                targets_field.value,
+                on_status_update=update_user_status,
+            )
 
             set_status("CONNECTING", ft.Colors.AMBER_400)
             page.update()
@@ -299,7 +392,7 @@ async def main(page: ft.Page) -> None:
                 )
 
                 for uid in sorted(raw_targets - {"*"}):
-                    update_user_status(uid, "Target User", "UNKNOWN")
+                    update_user_status(uid, "Target User", "UNKNOWN", "unknown")
 
                 set_status("LISTENING", ft.Colors.GREEN_400)
                 logger.info(
@@ -421,4 +514,7 @@ async def main(page: ft.Page) -> None:
 
 
 if __name__ == "__main__":
-    ft.run(main)
+    if is_gui_disabled():
+        asyncio.run(run_cli_tracker())
+    else:
+        ft.run(main)
